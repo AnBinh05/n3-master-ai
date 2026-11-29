@@ -7,7 +7,9 @@
   "hyperdrive": [
     {
       "binding": "PRIMARY_HYPERDRIVE",
-      "id": "18e096db29954a4aa37ca7f759f468ad"
+      "id": "18e096db29954a4aa37ca7f759f468ad",
+      // OpenNext starts Wrangler's local proxy during deploy. Production uses the ID above.
+      "localConnectionString": "postgresql://postgres@127.0.0.1:5432/n3_master_ai"
     }
   ],
   "assets": {
