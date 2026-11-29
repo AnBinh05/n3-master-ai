@@ -36,12 +36,8 @@ export interface DatacenterStatusReport {
   };
 }
 
-// Global state across hot reloads / workers
+// Routing state for the current process or Worker isolate
 const globalForPrisma = globalThis as unknown as {
-  prismaDC1?: PrismaClient;
-  prismaDC2?: PrismaClient;
-  pgPoolDC1?: Pool;
-  pgPoolDC2?: Pool;
   activeDatacenter?: DatacenterId;
   simulateFailure?: boolean;
   failoverHistory?: Array<{
@@ -82,128 +78,56 @@ function getEnv(key: string): string {
   return val.trim().replace(/^["']|["']$/g, '');
 }
 
-export type SupabaseConnectionMode = 'direct' | 'pooler' | 'session';
-
-export function getDatabaseUrl(dc: DatacenterId, mode: SupabaseConnectionMode = 'direct'): string {
-  let url = '';
-
-  if (dc === 'DC1_MUMBAI') {
-    url = getEnv('PRIMARY_DATABASE_URL') || getEnv('DATABASE_URL') || getEnv('DIRECT_URL');
-    url = url.trim().replace(/^["']|["']$/g, '');
-
-    // Phân tích và chuyển đổi chế độ kết nối tối ưu cho Supabase
-    if (url.includes('supabase.co') || url.includes('pooler.supabase.com')) {
-      const match = url.match(/postgresql:\/\/([^:]+):([^@]+)@([^:/]+)(?::(\d+))?\/([^?]+)/);
-      if (match) {
-        const [, user, pass, host, _port, db] = match;
-        let projectRef = '';
-        if (user.includes('.')) {
-          projectRef = user.split('.')[1];
-        } else if (host.includes('.supabase.co')) {
-          const hostParts = host.split('.');
-          if (hostParts[0] === 'db') projectRef = hostParts[1];
-        }
-
-        if (projectRef) {
-          if (mode === 'direct') {
-            // Chế độ Direct IPv6: Port 5432, user: postgres -> Không qua PgBouncer, chạy mượt mà trên Cloudflare Workers Edge
-            return `postgresql://postgres:${pass}@db.${projectRef}.supabase.co:5432/${db}?sslmode=no-verify`;
-          } else if (mode === 'session') {
-            return `postgresql://postgres.${projectRef}:${pass}@aws-0-ap-south-1.pooler.supabase.com:5432/${db}?sslmode=no-verify`;
-          } else {
-            return `postgresql://postgres.${projectRef}:${pass}@aws-0-ap-south-1.pooler.supabase.com:6543/${db}?sslmode=no-verify&pgbouncer=true`;
-          }
-        }
-      }
-    }
-  } else {
-    url = getEnv('SECONDARY_DATABASE_URL');
-    if (!url) {
-      return '';
-    }
-  }
-
-  // Chuẩn hóa và làm sạch chuỗi kết nối
-  url = url.trim().replace(/^["']|["']$/g, '');
-  url = url.replace(/&channel_binding=[^&]+/gi, '').replace(/\?channel_binding=[^&]+&?/gi, '?').replace(/\?$/, '');
-
-  // Bắt buộc dùng sslmode=no-verify để tránh lỗi self-signed cert của pooler AWS
-  if (url.includes('sslmode=')) {
-    url = url.replace(/sslmode=[^&]+/gi, 'sslmode=no-verify');
-  } else {
-    url += (url.includes('?') ? '&' : '?') + 'sslmode=no-verify';
-  }
-
-  if (url.includes(':6543') && !url.includes('pgbouncer=true')) {
-    url += (url.includes('?') ? '&' : '?') + 'pgbouncer=true';
-  }
-
-  return url.replace(/[?&]$/, '');
+function getDatabaseUrl(dc: DatacenterId): string {
+  return dc === 'DC1_MUMBAI'
+    ? getEnv('PRIMARY_DATABASE_URL') || getEnv('DATABASE_URL') || getEnv('DIRECT_URL')
+    : getEnv('SECONDARY_DATABASE_URL');
 }
 
-function createPoolFor(connectionString: string): Pool {
-  return new Pool({
-    connectionString,
-    ssl: { rejectUnauthorized: false },
-    max: 1, // Trên Serverless Edge Isolate, 1 client cho mỗi pool là tối ưu nhất tránh dead socket
-    idleTimeoutMillis: 10000,
-    connectionTimeoutMillis: 10000,
-  });
-}
-
-export function resetPrismaClient(dc?: DatacenterId) {
-  if (!dc || dc === 'DC1_MUMBAI') {
-    if (globalForPrisma.pgPoolDC1) {
-      try { globalForPrisma.pgPoolDC1.end().catch(() => {}); } catch {}
-    }
-    globalForPrisma.pgPoolDC1 = undefined;
-    globalForPrisma.prismaDC1 = undefined;
-  }
-  if (!dc || dc === 'DC2_SINGAPORE') {
-    if (globalForPrisma.pgPoolDC2) {
-      try { globalForPrisma.pgPoolDC2.end().catch(() => {}); } catch {}
-    }
-    globalForPrisma.pgPoolDC2 = undefined;
-    globalForPrisma.prismaDC2 = undefined;
-  }
-}
-
-export function resetPrismaClients() {
-  resetPrismaClient();
-}
-
-export function getClientFor(dc: DatacenterId, mode: SupabaseConnectionMode = 'direct'): PrismaClient {
-  const url = getDatabaseUrl(dc, mode);
-  if (!url) {
+function getConnectionAttempts(dc: DatacenterId): string[] {
+  const configuredUrl = getDatabaseUrl(dc);
+  if (!configuredUrl) {
     throw new Error(`Chưa cấu hình biến môi trường kết nối cho ${dc}`);
   }
 
-  if (dc === 'DC1_MUMBAI') {
-    if (mode === 'direct' && globalForPrisma.prismaDC1) return globalForPrisma.prismaDC1;
-    if (globalForPrisma.pgPoolDC1) {
-      try { globalForPrisma.pgPoolDC1.end().catch(() => {}); } catch {}
+  const url = new URL(configuredUrl);
+  url.searchParams.delete('channel_binding');
+  url.searchParams.set('sslmode', 'no-verify');
+
+  const attempts = [url.href];
+  if (dc === 'DC1_MUMBAI' && url.hostname.endsWith('.pooler.supabase.com')) {
+    const alternate = new URL(url);
+    alternate.port = url.port === '6543' ? '5432' : '6543';
+    if (alternate.port === '5432') {
+      alternate.searchParams.delete('pgbouncer');
+    } else {
+      alternate.searchParams.set('pgbouncer', 'true');
     }
-    const pool = createPoolFor(url);
-    pool.on('error', (err) => {
-      console.warn('[DC1 Mumbai Pool Error]:', err?.message);
-      resetPrismaClient('DC1_MUMBAI');
-    });
-    globalForPrisma.pgPoolDC1 = pool;
-    const adapter = new PrismaPg(pool);
-    const client = new PrismaClient({ adapter });
-    if (mode === 'direct') globalForPrisma.prismaDC1 = client;
-    return client;
-  } else {
-    if (globalForPrisma.prismaDC2) return globalForPrisma.prismaDC2;
-    const pool = createPoolFor(url);
-    pool.on('error', (err) => {
-      console.warn('[DC2 Singapore Pool Error]:', err?.message);
-      resetPrismaClient('DC2_SINGAPORE');
-    });
-    globalForPrisma.pgPoolDC2 = pool;
-    const adapter = new PrismaPg(pool);
-    globalForPrisma.prismaDC2 = new PrismaClient({ adapter });
-    return globalForPrisma.prismaDC2;
+    attempts.push(alternate.href);
+  }
+
+  while (attempts.length < 3) {
+    attempts.push(url.href);
+  }
+  return attempts;
+}
+
+async function withDatabaseClient<T>(
+  connectionString: string,
+  fn: (client: PrismaClient) => Promise<T>
+): Promise<T> {
+  // Worker sockets belong to the request that opened them.
+  const pool = new Pool({
+    connectionString,
+    max: 1,
+    connectionTimeoutMillis: 10000,
+  });
+  pool.on('error', (err) => console.warn('[Database pool error]', sanitizeError(err)));
+
+  try {
+    return await fn(new PrismaClient({ adapter: new PrismaPg(pool) }));
+  } finally {
+    await pool.end().catch((err) => console.warn('[Database pool cleanup]', sanitizeError(err)));
   }
 }
 
@@ -282,31 +206,22 @@ function recordFailover(from: DatacenterId, to: DatacenterId, reason: string) {
   }
 }
 
-// Hàm thực thi truy vấn có retry tự động luân chuyển phương thức kết nối (Direct IPv6 -> Pooler -> Session)
 export async function queryWithRetry<T>(
   dc: DatacenterId,
   fn: (client: PrismaClient) => Promise<T>
 ): Promise<T> {
-  let lastError: any = null;
-  const modes: SupabaseConnectionMode[] = ['direct', 'pooler', 'session'];
-
-  for (let attempt = 1; attempt <= 3; attempt++) {
+  const attempts = getConnectionAttempts(dc);
+  for (let index = 0; index < attempts.length - 1; index++) {
     try {
-      const mode = modes[attempt - 1];
-      const client = getClientFor(dc, mode);
-      return await fn(client);
-    } catch (err: any) {
-      lastError = err;
-      if (isConnectionError(err) && attempt < 3) {
-        console.warn(`[DC ${dc} AutoRetry] Socket lỗi "${err?.message}", đang thử phương thức kết nối khác (lần ${attempt + 1}/3)...`);
-        resetPrismaClient(dc);
-        await new Promise((r) => setTimeout(r, 150 * attempt));
-        continue;
-      }
-      throw err;
+      return await withDatabaseClient(attempts[index], fn);
+    } catch (err) {
+      if (!isConnectionError(err)) throw err;
+      console.warn('[Database retry]', dc, sanitizeError(err));
+      await new Promise((resolve) => setTimeout(resolve, 150 * (index + 1)));
     }
   }
-  throw lastError;
+
+  return withDatabaseClient(attempts[attempts.length - 1], fn);
 }
 
 // Thực thi câu lệnh qua proxy hỗ trợ Multi-Datacenter Failover
@@ -328,9 +243,8 @@ async function executeWithFailover<T>(
       recordFailover(
         currentDc,
         backupDc,
-        `Mất kết nối tới Datacenter ${currentDc} sau 3 lần thử (${err?.message})`
+        `Mất kết nối tới Datacenter ${currentDc} sau 3 lần thử (${sanitizeError(err)})`
       );
-      resetPrismaClient(currentDc);
       return await queryWithRetry(backupDc, operation);
     }
     throw err;
