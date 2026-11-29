@@ -58,24 +58,20 @@ if (!globalForPrisma.failoverHistory) {
   globalForPrisma.failoverHistory = [];
 }
 
-function getEnv(key: string): string {
-  let val = '';
-  // 1. Thử lấy từ context Cloudflare Workers
+function getWorkerEnv(): Record<string, unknown> | undefined {
   try {
     const { getCloudflareContext } = require('@opennextjs/cloudflare');
-    const ctx = getCloudflareContext();
-    if (ctx?.env?.[key] && typeof ctx.env[key] === 'string' && ctx.env[key].trim() !== '') {
-      val = ctx.env[key];
-    }
-  } catch {}
-
-  // 2. Thử lấy từ process.env
-  if (!val && process.env[key] && process.env[key]!.trim() !== '') {
-    val = process.env[key]!;
+    return getCloudflareContext().env;
+  } catch {
+    return undefined;
   }
+}
 
-  // Tự động gỡ bỏ dấu ngoặc kép hoặc khoảng trắng thừa nếu người dùng vô tình dán cả dấu "..." từ .env
-  return val.trim().replace(/^["']|["']$/g, '');
+function getEnv(key: string): string {
+  const binding = getWorkerEnv()?.[key];
+  const value = typeof binding === 'string' && binding.trim() ? binding : process.env[key] || '';
+
+  return value.trim().replace(/^["']|["']$/g, '');
 }
 
 function getDatabaseUrl(dc: DatacenterId): string {
@@ -85,6 +81,15 @@ function getDatabaseUrl(dc: DatacenterId): string {
 }
 
 function getConnectionAttempts(dc: DatacenterId): string[] {
+  if (dc === 'DC1_MUMBAI') {
+    const hyperdrive = getWorkerEnv()?.PRIMARY_HYPERDRIVE as { connectionString: string } | undefined;
+    if (hyperdrive) {
+      // Hyperdrive supplies the Worker endpoint and handles TLS to Supabase.
+      const { connectionString } = hyperdrive;
+      return [connectionString, connectionString, connectionString];
+    }
+  }
+
   const configuredUrl = getDatabaseUrl(dc);
   if (!configuredUrl) {
     throw new Error(`Chưa cấu hình biến môi trường kết nối cho ${dc}`);
